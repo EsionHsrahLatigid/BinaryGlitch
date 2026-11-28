@@ -120,10 +120,93 @@ void requireDifferentSamples (const std::vector<float>& a, const std::vector<flo
     require (a.size() == b.size(), message);
     require (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0, message);
 }
+
+void verifyByteSourceHandoff()
+{
+    bg::ByteSource source;
+    auto first = std::make_shared<const bg::ByteSource::ByteData> (4, 0x5a);
+    std::weak_ptr<const bg::ByteSource::ByteData> heldByAudio = first;
+    source.setData (std::move(first));
+    const auto* audio = source.getAudioData();
+    require (audio != nullptr && audio->front() == 0x5a, "audio did not receive the published bytes");
+
+    source.clear();
+    source.setData (std::make_shared<const bg::ByteSource::ByteData> (2, 0x33));
+    require (! heldByAudio.expired() && audio->front() == 0x5a,
+             "a file update must retain the bytes used in the current audio block");
+
+    audio = source.getAudioData();
+    require (audio != nullptr && audio->front() == 0x33, "audio did not receive the latest file update");
+    require (! heldByAudio.expired(), "the audio reader must not destroy the previous file");
+
+    source.clear();
+    source.setData (std::make_shared<const bg::ByteSource::ByteData> (1, 0x44));
+    require (heldByAudio.expired(), "the message thread did not reclaim the old file slot");
+    source.clear();
+    require (source.getAudioData() == nullptr, "audio did not observe the file being cleared");
+}
+
+void verifyBinaryFileState()
+{
+    const juce::TemporaryFile fixture (".bin");
+    const std::uint8_t bytes[] { 0x10, 0x5a, 0xc3, 0xff };
+    require (fixture.getFile().replaceWithData (bytes, sizeof(bytes)), "binary fixture could not be written");
+
+    struct StateListener final : juce::AudioProcessorListener
+    {
+        void audioProcessorParameterChanged(juce::AudioProcessor*, int, float) override {}
+        void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails& details) override
+        {
+            if (details.nonParameterStateChanged)
+                ++fileChanges;
+        }
+        int fileChanges = 0;
+    } listener;
+
+    BinaryGlitchAudioProcessor loaded;
+    loaded.addListener (&listener);
+    require (loaded.loadBinaryFile (fixture.getFile()), "explicit binary file load failed");
+    require (listener.fileChanges == 1, "explicit file load must mark non-parameter host state dirty");
+    setParameterNormalised (loaded, "sourceMode", 1.0f);
+    juce::MemoryBlock state;
+    loaded.getStateInformation (state);
+
+    BinaryGlitchAudioProcessor restored;
+    restored.setStateInformation (state.getData(), static_cast<int> (state.getSize()));
+    const auto saved = restored.getSourceFileState();
+    require (saved.file == fixture.getFile() && ! saved.loaded,
+             "session restore must retain the file name without opening it");
+
+    juce::AudioBuffer<float> fromFile (2, 256), fromFallback (2, 256);
+    fromFile.clear();
+    fromFallback.clear();
+    juce::MidiBuffer midi;
+    loaded.prepareToPlay (48000.0, 256);
+    restored.prepareToPlay (48000.0, 256);
+    loaded.processBlock (fromFile, midi);
+    restored.processBlock (fromFallback, midi);
+    require (std::memcmp(fromFile.getReadPointer (0), fromFallback.getReadPointer (0), 256 * sizeof(float)) != 0,
+             "the selected file bytes must reach the audio source");
+
+    loaded.clearLoadedFile();
+    require (listener.fileChanges == 2, "clearing a file must mark non-parameter host state dirty");
+    loaded.removeListener (&listener);
+    require (loaded.loadBinaryFile (fixture.getFile()), "reloading the fixture failed");
+
+    restored.clearLoadedFile();
+    juce::MemoryBlock clearedState;
+    restored.getStateInformation (clearedState);
+    loaded.setStateInformation (clearedState.getData(), static_cast<int> (clearedState.getSize()));
+    const auto cleared = loaded.getSourceFileState();
+    require (cleared.file == juce::File{} && ! cleared.loaded, "cleared session restored the previous file");
+}
 } // namespace
 
 int main()
 {
+    verifyByteSourceHandoff();
+    verifyBinaryFileState();
+
     BinaryGlitchAudioProcessor processor;
     processor.prepareToPlay (48000.0, 256);
     require (processor.internalSourceStorageBytesForTesting() == 0,

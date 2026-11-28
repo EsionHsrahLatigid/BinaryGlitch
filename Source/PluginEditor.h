@@ -5,7 +5,8 @@
 
 class BinaryGlitchAudioProcessor;
 
-class BinaryGlitchAudioProcessorEditor final : public juce::AudioProcessorEditor
+class BinaryGlitchAudioProcessorEditor final : public juce::AudioProcessorEditor,
+                                              private juce::Timer
 {
 public:
     explicit BinaryGlitchAudioProcessorEditor (BinaryGlitchAudioProcessor&);
@@ -20,9 +21,18 @@ public:
     static constexpr int minimumHeight = ehl::juce_design::Metrics::minimumHeight;
 
 private:
+    void chooseBinaryFile();
+    void setFileMode (bool enabled);
+    void timerCallback() override;
+
+    BinaryGlitchAudioProcessor& owner;
     ehl::juce_design::LookAndFeel lookAndFeel;
+    juce::TextButton loadFileButton { "Load file…" };
+    juce::TextButton clearFileButton { "Clear file" };
+    juce::Label fileStatus;
     juce::Viewport controlsViewport;
     juce::GenericAudioProcessorEditor generic;
+    std::unique_ptr<juce::FileChooser> chooser;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BinaryGlitchAudioProcessorEditor)
 };

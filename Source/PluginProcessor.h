@@ -4,6 +4,7 @@
 #include "Dsp/ByteSource.h"
 #include "Dsp/FaultEngine.h"
 #include "Dsp/Comb.h"
+#include <mutex>
 
 class BinaryGlitchAudioProcessor final : public juce::AudioProcessor
 {
@@ -37,9 +38,16 @@ public:
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     // File loading API (called from editor / message thread)
+    struct SourceFileState
+    {
+        juce::File file;
+        bool loaded = false;
+    };
+
     bool loadBinaryFile (const juce::File& file, juce::String* outError = nullptr);
     void clearLoadedFile();
     juce::File getLastLoadedFile() const;
+    SourceFileState getSourceFileState() const;
 
     juce::AudioProcessorValueTreeState& getAPVTS() { return apvts; }
 
@@ -56,6 +64,7 @@ private:
     // ---- Data source ----
     bg::ByteSource byteSource;
     uint32_t internalSeed { 0u };
+    std::atomic<bool> seedResetRequested { false };
 
     // ---- Transport ----
     double sr { 44100.0 };
@@ -87,7 +96,8 @@ private:
     juce::dsp::IIR::Coefficients<float>::Ptr hpfCoefficients[2];
     float currentHpHz { -1.0f };
 
-    juce::File lastFile;
+    mutable std::mutex sourceFileMutex;
+    SourceFileState sourceFile;
 
     // Helpers
     void updateDerived();

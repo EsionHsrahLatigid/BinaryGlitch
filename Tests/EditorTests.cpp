@@ -67,6 +67,19 @@ int main()
     require (viewport->getY() >= ehl::juce_design::Metrics::headerHeight,
              "generic controls viewport must sit below the shared header");
 
+    auto* load = editor->findChildWithID ("binaryglitch-load-file");
+    auto* clear = editor->findChildWithID ("binaryglitch-clear-file");
+    auto* status = editor->findChildWithID ("binaryglitch-file-status");
+    require (load != nullptr && clear != nullptr && status != nullptr,
+             "editor must expose binary file selection, clearing, and status");
+    for (const auto* control : { load, clear, status })
+        require (editor->getLocalBounds().contains (control->getBounds())
+                     && control->getHeight() >= 24
+                     && control->getBottom() <= viewport->getY(),
+                 "binary file controls must fit above the parameters at minimum size");
+    require (load->isEnabled() && ! clear->isEnabled(),
+             "the empty file state must support loading and disable clearing");
+
     editor->setBounds (0, 0, BinaryGlitchAudioProcessorEditor::defaultWidth,
                        BinaryGlitchAudioProcessorEditor::defaultHeight);
     checkPaintContract (*editor);

@@ -133,8 +133,9 @@ void BinaryGlitchAudioProcessor::updateDerived()
     w.stall   = *apvts.getRawParameterValue(pWStall.getParamID());
     fault.setWeights(w);
 
+    const bool resetSeed = seedResetRequested.exchange(false, std::memory_order_acquire);
     const auto requestedSeed = static_cast<uint32_t>(*apvts.getRawParameterValue(pSeed.getParamID()));
-    if (requestedSeed != internalSeed)
+    if (resetSeed || requestedSeed != internalSeed)
         applyInternalSeed(requestedSeed);
 
     const float hpHz = *apvts.getRawParameterValue(pDcHpHz.getParamID());
@@ -266,10 +267,10 @@ void BinaryGlitchAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         buffer.clear (i, 0, buffer.getNumSamples());
 
     // Select active byte data
-    std::shared_ptr<const bg::ByteSource::ByteData> fileData = byteSource.getData();
+    const auto* fileData = byteSource.getAudioData();
 
     const int mode = (int) *apvts.getRawParameterValue(pSourceMode.getParamID());
-    const auto* active = (mode == 1 && fileData != nullptr && ! fileData->empty()) ? fileData.get() : nullptr;
+    const auto* active = (mode == 1 && fileData != nullptr && ! fileData->empty()) ? fileData : nullptr;
 
     const float readRateBytes = *apvts.getRawParameterValue(pReadRate.getParamID());
     const int frameSize = (int) *apvts.getRawParameterValue(pFrameSize.getParamID());
@@ -415,8 +416,9 @@ void BinaryGlitchAudioProcessor::getStateInformation (juce::MemoryBlock& destDat
 {
     auto state = apvts.copyState();
 
-    if (lastFile.existsAsFile())
-        state.setProperty("lastFile", lastFile.getFullPathName(), nullptr);
+    const auto savedFile = getSourceFileState();
+    if (savedFile.file != juce::File{})
+        state.setProperty("lastFile", savedFile.file.getFullPathName(), nullptr);
 
     std::unique_ptr<juce::XmlElement> xml (state.createXml());
     copyXmlToBinary(*xml, destData);
@@ -430,14 +432,24 @@ void BinaryGlitchAudioProcessor::setStateInformation (const void* data, int size
 
     if (xml->hasTagName(apvts.state.getType()))
     {
-        apvts.replaceState(juce::ValueTree::fromXml(*xml));
+        auto state = juce::ValueTree::fromXml(*xml);
+        const auto path = state.getProperty("lastFile").toString();
+        const auto savedFile = juce::File::isAbsolutePath(path) ? juce::File(path) : juce::File{};
+        state.removeProperty("lastFile", nullptr);
+        apvts.replaceState(state);
 
-        const auto p = apvts.state.getProperty("lastFile").toString();
-        if (p.isNotEmpty())
-            lastFile = juce::File(p);
+        // Keep the restored path as a chooser hint. A session may reference a
+        // missing file or a volume the user has not chosen to open.
+        {
+            std::lock_guard lock(sourceFileMutex);
+            if (sourceFile.file != savedFile)
+            {
+                byteSource.clear();
+                sourceFile = { savedFile, false };
+            }
+        }
 
-        const auto s = static_cast<uint32_t>(*apvts.getRawParameterValue(pSeed.getParamID()));
-        applyInternalSeed(s);
+        seedResetRequested.store(true, std::memory_order_release);
     }
 }
 
@@ -451,20 +463,34 @@ bool BinaryGlitchAudioProcessor::loadBinaryFile (const juce::File& file, juce::S
         return false;
     }
 
-    byteSource.setData(bytes);
-    lastFile = file;
+    {
+        std::lock_guard lock(sourceFileMutex);
+        byteSource.setData(std::move(bytes));
+        sourceFile = { file, true };
+    }
+    updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
     return true;
 }
 
 void BinaryGlitchAudioProcessor::clearLoadedFile()
 {
-    byteSource.clear();
-    lastFile = juce::File{};
+    {
+        std::lock_guard lock(sourceFileMutex);
+        byteSource.clear();
+        sourceFile = {};
+    }
+    updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
 }
 
 juce::File BinaryGlitchAudioProcessor::getLastLoadedFile() const
 {
-    return lastFile;
+    return getSourceFileState().file;
+}
+
+BinaryGlitchAudioProcessor::SourceFileState BinaryGlitchAudioProcessor::getSourceFileState() const
+{
+    std::lock_guard lock(sourceFileMutex);
+    return sourceFile;
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout BinaryGlitchAudioProcessor::createParameterLayout()

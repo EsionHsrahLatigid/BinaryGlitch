@@ -1,7 +1,9 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include <array>
 #include <atomic>
+#include <filesystem>
 #include <memory>
 #include <vector>
 
@@ -14,32 +16,32 @@ public:
 
     void setData (std::shared_ptr<const ByteData> newData)
     {
-        std::atomic_store(&data, std::move(newData));
+        slots[writerSlot] = std::move(newData);
+        writerSlot = publishedSlot.exchange(writerSlot | pending, std::memory_order_acq_rel) & slotMask;
     }
 
-    std::shared_ptr<const ByteData> getData() const
+    // Audio thread only. The returned data remains alive until the next read.
+    const ByteData* getAudioData() noexcept
     {
-        return std::atomic_load(&data);
-    }
-
-    bool hasData() const
-    {
-        auto d = getData();
-        return d != nullptr && ! d->empty();
+        if ((publishedSlot.load(std::memory_order_acquire) & pending) != 0)
+            readerSlot = publishedSlot.exchange(readerSlot, std::memory_order_acq_rel) & slotMask;
+        return slots[readerSlot].get();
     }
 
     void clear()
     {
-        std::atomic_store(&data, std::shared_ptr<const ByteData>());
+        setData({});
     }
 
     static std::shared_ptr<const ByteData> loadFileToMemory (const juce::File& file,
                                                             size_t maxBytes,
                                                             juce::String* outError = nullptr)
     {
-        if (! file.existsAsFile())
+        std::error_code fileError;
+        if (! std::filesystem::is_regular_file (
+                std::filesystem::u8path (file.getFullPathName().toStdString()), fileError))
         {
-            if (outError) *outError = "File does not exist.";
+            if (outError) *outError = "Choose an existing regular file.";
             return {};
         }
 
@@ -73,7 +75,16 @@ public:
     }
 
 private:
-    std::shared_ptr<const ByteData> data;
+    static constexpr unsigned slotMask = 3;
+    static constexpr unsigned pending = 4;
+    static_assert(std::atomic<unsigned>::is_always_lock_free);
+
+    // The serialized writer, audio reader, and handoff each own one slot.
+    // Exchanging indices keeps all shared_ptr replacement on the writer side.
+    std::array<std::shared_ptr<const ByteData>, 3> slots;
+    unsigned writerSlot = 0;
+    unsigned readerSlot = 1;
+    std::atomic<unsigned> publishedSlot { 2 };
 };
 
 } // namespace bg
